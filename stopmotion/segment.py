@@ -17,7 +17,7 @@ class Blob:
     box: Box
     strength: float  # area weighted by contrast with the background
     center: tuple[float, float]
-    colour: np.ndarray  # normalised colour histogram, to recognise it in other frames
+    colour: np.ndarray  # see _colour_signature
 
 
 def difference(frame: np.ndarray, background: np.ndarray, known: np.ndarray,
@@ -67,9 +67,22 @@ def hysteresis(diff: np.ndarray, threshold: float) -> np.ndarray:
     return keep[labels]
 
 
-def _colour_histogram(image: np.ndarray, mask: np.ndarray) -> np.ndarray:
-    hist = cv2.calcHist([image], [0, 1, 2], mask, [6, 6, 6], [0, 256] * 3).ravel()
-    return np.sqrt(hist / max(1.0, hist.sum()))
+def _colour_signature(pixels: np.ndarray, weights: np.ndarray) -> np.ndarray:
+    """Smoothed colour histogram; the dot product of two is their likeness (0-1).
+
+    Pixels count by how much they stand out, so snow caught between someone's
+    legs hardly matters.  Smoothing lets a colour that shifts a little with
+    the light still match, instead of falling into a different bin.
+    """
+    bins = 12
+    index = (pixels.astype(np.int32) * bins) >> 8
+    flat = (index[:, 0] * bins + index[:, 1]) * bins + index[:, 2]
+    hist = np.bincount(flat, weights, minlength=bins ** 3).reshape(bins, bins, bins)
+    for axis in (0, 1, 2, 0, 1, 2):
+        padded = np.pad(hist, [(1, 1) if a == axis else (0, 0) for a in range(3)], mode="edge")
+        padded = np.moveaxis(padded, axis, 0)
+        hist = np.moveaxis((padded[:-2] + 2 * padded[1:-1] + padded[2:]) / 4, 0, axis)
+    return np.sqrt(hist.ravel() / max(1e-9, hist.sum()))
 
 
 def find_blobs(image: np.ndarray, diff: np.ndarray, threshold: float, min_area: int,
@@ -85,15 +98,16 @@ def find_blobs(image: np.ndarray, diff: np.ndarray, threshold: float, min_area: 
     for i in order:
         x, y, w, h = (int(v) for v in stats[i, :4])
         window = np.s_[y:y + h, x:x + w]
-        inside = (labels[window] == i).astype(np.uint8)
-        strength = float(np.minimum(diff[window], 100)[inside > 0].sum()) / 100
+        inside = labels[window] == i
+        contrast = np.minimum(diff[window][inside], 100) / 100
+        strength = float(contrast.sum())
         # Things cut off by the frame's border are more often scenery passing
         # by; a tree trunk is cut off at the top *and* bottom.
         borders = (x == 0) + (y == 0) + (x + w == diff.shape[1]) + (y + h == diff.shape[0])
         strength /= 3 ** borders
         blobs.append(Blob((x, y, x + w, y + h), strength,
                           (float(centers[i][0]), float(centers[i][1])),
-                          _colour_histogram(image[window], inside)))
+                          _colour_signature(image[window][inside], contrast)))
     return blobs
 
 

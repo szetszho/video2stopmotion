@@ -10,11 +10,19 @@ import cv2
 
 from .align import METHODS
 from .pipeline import DEFAULT_OPTIONS, SEGMENT_METHODS, SegmentOptions, Session
+from .track import Pick
 from .video import load_clip
 
 
 def parse_frames(text: str) -> list[int]:
     return [int(part) for part in text.replace(" ", "").split(",") if part]
+
+
+def parse_pick(text: str) -> tuple[float, float, float]:
+    time_sec, x, y = (float(part) for part in text.split(","))
+    if not (0 <= x <= 1 and 0 <= y <= 1):
+        raise argparse.ArgumentTypeError("X and Y are fractions of the picture, from 0 to 1")
+    return time_sec, x, y
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -26,6 +34,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--poses", type=int, default=7, help="number of poses to pick automatically")
     p.add_argument("--frames", type=parse_frames, default=None,
                    help="explicit comma-separated frame indices (overrides --poses)")
+    p.add_argument("--follow", type=parse_pick, default=None, metavar="TIME,X,Y",
+                   help="who to follow: a point on them at TIME seconds, with X and Y as "
+                        "fractions of the width and height (e.g. 2.5,0.4,0.6)")
     p.add_argument("--spacing", type=float, default=1.0, help=">1 spreads poses apart")
     p.add_argument("--opacity", type=float, default=1.0)
     p.add_argument("--no-shadow", action="store_true")
@@ -45,7 +56,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     session = Session(clip)
-    session.prepare(align_method=args.align, backdrop_density=args.backdrop_frames)
+    pick = None
+    if args.follow:
+        at, x, y = args.follow
+        pick = Pick(clip.index_at(at), x * clip.size[0], y * clip.size[1])
+    session.prepare(align_method=args.align, backdrop_density=args.backdrop_frames, pick=pick)
 
     frames = args.frames if args.frames is not None else session.auto_keyframes(args.poses)
     bad = [i for i in frames if not 0 <= i < len(clip)]

@@ -31,8 +31,9 @@ python app.py        # then open http://localhost:7860
 
 1. **Video** — upload a clip (1080p works well; larger is downscaled).
 2. **Trim** — set start and end around the action (1–5 s).
-3. **Generate** — aligns the frames, finds the subject, builds the backdrop and picks poses.
-4. **Refine** — everything here updates the picture immediately:
+3. **Who to follow** (optional) — the app picks the most prominent mover. If that is the wrong person, scrub to a moment where yours is clear of others and click them. This works before Generate, or after it in a few seconds; a green box shows who is being followed.
+4. **Generate** — aligns the frames, finds the subject, builds the backdrop and picks poses.
+5. **Refine** — everything here updates the picture immediately:
    - **Number of poses** re-picks poses evenly along the subject's path.
    - **Spacing** spreads poses apart (above 1) or pulls them together, keeping their relative positions. Useful for tight turns where poses overlap. Poses pushed past the edge of the backdrop extend the canvas with black.
    - **Filmstrip** — click a thumbnail to add or remove that pose. Or type frame numbers in **Frames**.
@@ -44,6 +45,7 @@ python app.py        # then open http://localhost:7860
 ```bash
 python -m stopmotion clip.mp4 -o composite.png --start 1.0 --end 3.5 --poses 8
 python -m stopmotion clip.mp4 --frames 0,14,30,52 --spacing 1.4
+python -m stopmotion clip.mp4 --follow 2.5,0.4,0.6   # the person at 2.5 s, 40% across, 60% down
 python -m stopmotion --help
 ```
 
@@ -67,7 +69,7 @@ image = session.render(frames, spacing=1.3)         # milliseconds; call as ofte
 | Background halo around the subject | **Shrink** +1, or raise **Threshold** |
 | Backdrop is smeared or doubled (snow, water, sky) | Alignment **flow**, then Generate |
 | Poses pile up on short turns | Raise **Spacing** (2–2.5 suits turns towards the camera), or fewer poses |
-| The wrong person or thing is cut out | Trim so nobody else passes close to the camera, and so the subject is visible and moving throughout; the app warns if it was rarely found |
+| The wrong person or thing is cut out | Click the right one under **Who to follow**; if that fails, trim so the subject is visible and moving throughout; the app warns if it was rarely found |
 | A pose is missing entirely | The status line names the frame; pick a neighbouring one in the filmstrip |
 | Subject barely moves, or matches the background's colours | Cut-out method **AI model** |
 

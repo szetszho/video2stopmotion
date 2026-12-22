@@ -48,3 +48,12 @@ def test_cli_writes_a_composite_from_compressed_video(video_path, tmp_path, caps
 
 def test_cli_rejects_out_of_range_frames(video_path, tmp_path):
     assert main([video_path, "-o", str(tmp_path / "x.png"), "--frames", "0,999"]) == 1
+
+
+def test_cli_follows_a_point(video_path, scene, tmp_path, capsys):
+    x, y = (scene.subject_centers[24] - scene.offsets[24]) / (640, 360)
+    follow = f"{24 / scene.fps},{x},{y}"
+    assert main([video_path, "-o", str(tmp_path / "f.png"), "--follow", follow]) == 0
+    assert "warning" not in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        main([video_path, "--follow", "1,500,300"])

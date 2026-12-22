@@ -14,7 +14,7 @@ import numpy as np
 
 from .align import Alignment
 from .background import LocalBackground
-from .geometry import Box, apply, rescaled, shrink_to
+from .geometry import Box, Size, apply, rescaled, shrink_to
 from .segment import Blob, difference, find_blobs
 
 _TRACK_SIDE = 480
@@ -25,6 +25,33 @@ _JUMP_COST = 8.0         # per frame-diagonal moved between linked blobs
 _COLOUR_COST = 1.0       # for a complete change of colours
 _SKIP_COST = 0.15        # per frame in which the subject is not seen
 _MAX_SKIP = 12
+# With a person picked by the user:
+_LOOKALIKE = 0.93         # colour similarity (0-1) to the pick below which it is someone else
+_STRANGER_COST = 20.0    # per unit of similarity short of that
+_PICK_REACH = 5          # frames searched around the click for something that moved
+_PICK_RADIUS = 0.06      # of the frame diagonal; how far off a click may be
+
+
+@dataclass(frozen=True)
+class Pick:
+    """The user's answer to "follow whom?": a point on the subject in one frame."""
+
+    index: int
+    x: float                  # full-resolution frame px
+    y: float
+
+
+@dataclass
+class Movers:
+    """Everything that moves independently of the camera, per frame.
+
+    Finding them is the slow part of tracking; choosing which one to follow
+    is instant, so the choice can be changed without starting over.
+    """
+
+    blobs: list[list[Blob]]   # in downscaled pixels
+    scale: float              # downscaled / full resolution
+    size: Size                # full resolution
 
 
 @dataclass
@@ -37,23 +64,53 @@ class Track:
         return ~np.isnan(self.centers[:, 0])
 
 
-def _best_path(candidates: list[list[Blob]], diagonal: float) -> dict[int, Blob]:
+def _picked_blob(movers: Movers, pick: Pick) -> tuple[int, int]:
+    """(frame, blob number) nearest to a click, looking at nearby frames if needed."""
+    point = np.array([pick.x, pick.y]) * movers.scale
+    radius = _PICK_RADIUS * float(np.hypot(*movers.size)) * movers.scale
+    order = sorted(range(len(movers.blobs)), key=lambda i: abs(i - pick.index))
+    for i in order[:2 * _PICK_REACH + 1]:
+        distances = []
+        for blob in movers.blobs[i]:
+            x0, y0, x1, y1 = blob.box
+            outside = np.maximum(0, np.maximum([x0, y0] - point, point - [x1, y1]))
+            # Inside several boxes, the one centred closest to the click wins.
+            distances.append((float(np.hypot(*outside)), float(np.hypot(*(point - blob.center)))))
+        if distances and min(distances)[0] <= radius:
+            return i, distances.index(min(distances))
+    raise ValueError("Nothing is moving where you clicked. Click on the person's body, "
+                     "in a frame where they are clearly visible.")
+
+
+def _best_path(candidates: list[list[Blob]], diagonal: float,
+               picked: tuple[int, int] | None = None) -> dict[int, Blob]:
     """The most plausible single object through the clip (dynamic programming).
 
     Movement is judged in *frame* coordinates: whoever films a sport keeps
     the athlete in view, so the subject drifts slowly across the frame while
     trees, posts and other parallax sweep through it.  Frames may be skipped,
     so a subject passing behind something is picked up again afterwards.
+
+    With ``picked`` (frame, blob number), the path has to go through that
+    blob and stays with whatever has similar colours, however small.
     """
     top = max((b.strength for blobs in candidates for b in blobs), default=0)
     if top == 0:
         return {}
+    chosen = candidates[picked[0]][picked[1]] if picked else None
+    if chosen is not None:
+        top = max(chosen.strength, 1e-6)  # size relative to the pick, not to bystanders
     centers = [np.array([b.center for b in blobs]).reshape(-1, 2) for blobs in candidates]
     colours = [np.array([b.colour for b in blobs]) for blobs in candidates]
     scores: list[np.ndarray] = []
     links: list[list[tuple[int, int] | None]] = []
     for i, blobs in enumerate(candidates):
         reward = np.array([np.sqrt(b.strength / top) for b in blobs])
+        if chosen is not None and blobs:
+            likeness = colours[i] @ chosen.colour
+            reward = np.minimum(reward, 1) - _STRANGER_COST * np.maximum(0, _LOOKALIKE - likeness)
+            if i == picked[0]:
+                reward[picked[1]] = 1e6  # outweighs any path that avoids it
         best, link = np.zeros(len(blobs)), [None] * len(blobs)
         for j in range(max(0, i - _MAX_SKIP - 1), i):
             if not blobs or not candidates[j]:
@@ -79,26 +136,36 @@ def _best_path(candidates: list[list[Blob]], diagonal: float) -> dict[int, Blob]
     return path
 
 
-def track_subject(frames: list[np.ndarray], alignment: Alignment, fps: float) -> Track:
-    """Locate the moving subject in each frame of an aligned clip."""
-    h, w = frames[0].shape[:2]
+def find_movers(frames: list[np.ndarray], alignment: Alignment, fps: float) -> Movers:
+    """Detect everything that moves in each frame of an aligned clip."""
     small = [shrink_to(f, _TRACK_SIDE) for f in frames]
-    sh, sw = small[0].shape[:2]
-    scale = sw / w
+    h, w = small[0].shape[:2]
+    scale = w / frames[0].shape[1]
     background = LocalBackground(
         small, Alignment(to_reference=alignment.to_reference, lost=alignment.lost,
                          steps=[rescaled(s, scale) for s in alignment.steps]), fps)
-    candidates = []
+    min_area = max(12, int(w * h * _MIN_AREA))
+    blobs = []
     for i, frame in enumerate(small):
-        diff = difference(frame, *background.view(i, (0, 0, sw, sh)), denoise=False)
-        candidates.append(find_blobs(frame, diff, _TRACK_THRESHOLD, max(12, int(sw * sh * _MIN_AREA))))
+        diff = difference(frame, *background.view(i, (0, 0, w, h)), denoise=False)
+        blobs.append(find_blobs(frame, diff, _TRACK_THRESHOLD, min_area))
+    return Movers(blobs=blobs, scale=scale, size=(frames[0].shape[1], frames[0].shape[0]))
 
-    boxes: list[Box | None] = [None] * len(frames)
-    centers = np.full((len(frames), 2), np.nan)
-    for i, blob in _best_path(candidates, float(np.hypot(sw, sh))).items():
-        x0, y0, x1, y1 = (v / scale for v in blob.box)
+
+def follow(movers: Movers, pick: Pick | None = None) -> Track:
+    """Follow the picked person, or the most prominent mover, through the clip.
+
+    Raises ValueError if ``pick`` is not on anything that moves.
+    """
+    w, h = movers.size
+    picked = _picked_blob(movers, pick) if pick else None
+    diagonal = float(np.hypot(w, h)) * movers.scale
+    boxes: list[Box | None] = [None] * len(movers.blobs)
+    centers = np.full((len(boxes), 2), np.nan)
+    for i, blob in _best_path(movers.blobs, diagonal, picked).items():
+        x0, y0, x1, y1 = (v / movers.scale for v in blob.box)
         boxes[i] = (int(x0), int(y0), min(w, int(np.ceil(x1))), min(h, int(np.ceil(y1))))
-        centers[i] = np.array(blob.center) / scale
+        centers[i] = np.array(blob.center) / movers.scale
     return Track(boxes=boxes, centers=centers)
 
 

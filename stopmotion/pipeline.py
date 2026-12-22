@@ -20,6 +20,7 @@ from .background import LocalBackground
 from .compose import Layer
 from .geometry import expand
 from .panorama import Panorama, build_panorama
+from .track import Pick
 from .video import Clip
 
 SEGMENT_METHODS = ("classical", "ai")
@@ -52,10 +53,13 @@ class _Prepared:
     """Everything ``prepare`` computes; replaced as a whole, never half-updated."""
 
     alignment: Alignment
+    movers: track.Movers
+    density: int
     background: LocalBackground
     track: track.Track
     panorama: Panorama
     positions: np.ndarray
+    pick_problem: str | None = None
 
 
 class Session:
@@ -68,25 +72,50 @@ class Session:
 
     # ── Stage 1: once per clip ──────────────────────────────────────────
     def prepare(self, align_method: str = "orb", backdrop_density: int = 12,
-                progress: Progress | None = None) -> None:
+                progress: Progress | None = None, pick: Pick | None = None) -> None:
+        """Analyse the clip, following ``pick`` or else the most prominent mover.
+
+        If nothing moves at ``pick``, the choice is automatic after all, and
+        ``warnings()`` says so: the analysis is too slow to throw away.
+        """
         report = progress or (lambda fraction, message: None)
         frames, fps = self.clip.frames, self.clip.fps
-        size = self.clip.size
         report(0.0, "Aligning frames")
         alignment = align_frames(frames, method=align_method,
-                                 progress=lambda f, m: report(0.6 * f, m))
-        report(0.6, "Tracking subject")
-        subject = track.track_subject(frames, alignment, fps)
-        report(0.85, "Building backdrop")
-        panorama = build_panorama(
-            frames, alignment.to_reference, density=backdrop_density,
-            exclude=[expand(b, 0.35, 12, size) if b else None for b in subject.boxes])
-        self._prepared = _Prepared(
-            alignment=alignment, background=LocalBackground(frames, alignment, fps),
-            track=subject, panorama=panorama,
-            positions=track.canvas_positions(subject, panorama.transforms))
+                                 progress=lambda f, m: report(0.5 * f, m))
+        report(0.5, "Finding everyone who moves")
+        movers = track.find_movers(frames, alignment, fps)
+        report(0.8, "Building backdrop")
+        try:
+            self._prepared = self._follow(alignment, movers, backdrop_density, pick)
+        except ValueError as exc:
+            self._prepared = self._follow(alignment, movers, backdrop_density, None)
+            self._prepared.pick_problem = f"{exc} Followed the most prominent mover instead."
         self._layers.clear()
         report(1.0, "Ready")
+
+    def follow(self, pick: Pick | None) -> None:
+        """Switch to another person (None: choose automatically).
+
+        Reuses the slow analysis.  If nothing moves at ``pick``, raises
+        ValueError and leaves the session as it was.
+        """
+        ready = self._ready
+        self._prepared = self._follow(ready.alignment, ready.movers, ready.density, pick)
+        self._layers.clear()
+
+    def _follow(self, alignment: Alignment, movers: track.Movers, density: int,
+                pick: Pick | None) -> _Prepared:
+        frames = self.clip.frames
+        subject = track.follow(movers, pick)
+        panorama = build_panorama(
+            frames, alignment.to_reference, density=density,
+            exclude=[expand(b, 0.35, 12, self.clip.size) if b else None for b in subject.boxes])
+        return _Prepared(
+            alignment=alignment, movers=movers, density=density,
+            background=LocalBackground(frames, alignment, self.clip.fps),
+            track=subject, panorama=panorama,
+            positions=track.canvas_positions(subject, panorama.transforms))
 
     @property
     def _ready(self) -> _Prepared:
@@ -111,6 +140,8 @@ class Session:
         """Plain-language notes about anything that is likely to look wrong."""
         n, notes = len(self.clip), []
         lost, found = len(self._ready.alignment.lost), int(self.track.found.sum())
+        if self._ready.pick_problem:
+            notes.append(self._ready.pick_problem)
         if lost > 0.05 * n:
             notes.append(f"Camera motion could not be measured in {lost} of {n} frames; "
                          "the backdrop may be misaligned. Try the 'flow' alignment.")

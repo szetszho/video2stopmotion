@@ -37,6 +37,10 @@ class Clip:
     def __len__(self) -> int:
         return len(self.frames)
 
+    def index_at(self, time: float) -> int:
+        """The frame shown at ``time`` seconds into the source video."""
+        return int(np.abs(np.array(self.times) - time).argmin())
+
     @property
     def size(self) -> Size:
         h, w = self.frames[0].shape[:2]

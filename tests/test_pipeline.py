@@ -8,11 +8,11 @@ from stopmotion import Clip, SegmentOptions, Session
 from stopmotion.align import align_frames
 
 
-def _layer_mask(session, index, options=SegmentOptions()):
+def _layer_mask(session, index, options=None):
     """Boolean canvas-sized mask of a layer."""
     w, h = session.panorama.size
     mask = np.zeros((h, w), bool)
-    layer = session.layer(index, options)
+    layer = session.layer(index, options or SegmentOptions())
     if layer is None:
         return mask
     x, y = layer.origin
@@ -29,7 +29,7 @@ def _truth_mask(session, scene, index):
 
 @pytest.mark.parametrize("method", ["orb", "flow"])
 def test_alignment_recovers_camera_motion(scene, method):
-    transforms = align_frames(scene.frames, method=method)
+    transforms = align_frames(scene.frames, method=method).to_reference
     ref = len(scene.frames) // 2
     errors = [np.linalg.norm(t[:2, 2] - (scene.offsets[i] - scene.offsets[ref]))
               for i, t in enumerate(transforms)]
@@ -52,7 +52,7 @@ def test_backdrop_does_not_contain_the_subject(session, scene):
     world = cv2.warpAffine(scene.world, np.float32([[1, 0, shift[0]], [0, 1, shift[1]]]), (w, h))
     error = cv2.absdiff(world, session.panorama.image).max(axis=2)
     for i in range(len(scene.frames)):
-        footprint = _truth_mask(session, scene, i) & (session.panorama.coverage > 0)
+        footprint = _truth_mask(session, scene, i) & session.panorama.image.any(axis=2)
         assert np.mean(error[footprint] > 60) < 0.1, f"subject ghost left at frame {i}"
 
 
@@ -99,3 +99,36 @@ def test_methods_require_prepare(scene):
     fresh = Session(Clip(scene.frames[:3], [0, 1, 2], 30.0))
     with pytest.raises(RuntimeError):
         fresh.render([0])
+
+
+def test_tracks_the_subject_not_foreground_parallax(hard_session, hard_scene):
+    """Trunks near the camera are bigger and move more than the subject."""
+    truth = hard_scene.subject_centers - hard_scene.offsets
+    errors = np.linalg.norm(hard_session.track.centers - truth, axis=1)
+    visible = np.array([m.sum() > 0.8 * hard_scene.subject_masks[0].sum() for m in hard_scene.subject_masks])
+    assert np.mean(errors[visible] < 30) > 0.9
+
+
+def test_neighbour_transforms_are_subpixel(scene):
+    alignment = align_frames(scene.frames)
+    for j, t in alignment.neighbours(24, 15).items():
+        expected = scene.offsets[j] - scene.offsets[24]
+        assert np.linalg.norm(t[:2, 2] / t[2, 2] - expected) < 1.5
+
+
+def test_warnings_explain_untrackable_footage(session):
+    assert session.warnings() == []
+    rng = np.random.default_rng(0)
+    still = np.full((180, 320, 3), 128, np.uint8)
+    frames = [cv2.add(still, rng.integers(0, 3, still.shape, np.uint8)) for _ in range(12)]
+    blank = Session(Clip(frames, [i / 30 for i in range(12)], 30.0))
+    blank.prepare()
+    assert any("subject" in note for note in blank.warnings())
+    assert blank.render(blank.auto_keyframes(4)).shape[2] == 3
+
+
+def test_unknown_methods_are_rejected(scene):
+    with pytest.raises(ValueError):
+        SegmentOptions(method="magic")
+    with pytest.raises(ValueError):
+        align_frames(scene.frames[:3], method="magic")

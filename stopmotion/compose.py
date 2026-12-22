@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from .panorama import Box
+from .geometry import Box, apply, corners, translation
 
 _SHADOW_STRENGTH = 0.15
 _SHADOW_BLUR = 21
@@ -31,17 +31,15 @@ def make_layer(frame: np.ndarray, mask: np.ndarray, region: Box,
         return None
     pad = _SHADOW_BLUR + 2 * feather + 2
     x0, y0 = region[0], region[1]
-    corners = np.float32([[xs.min() + x0, ys.min() + y0], [xs.max() + x0 + 1, ys.min() + y0],
-                          [xs.max() + x0 + 1, ys.max() + y0 + 1], [xs.min() + x0, ys.max() + y0 + 1]])
-    on_canvas = cv2.perspectiveTransform(corners.reshape(-1, 1, 2), to_canvas).reshape(-1, 2)
-    left, top = np.floor(on_canvas.min(axis=0)).astype(int) - pad
-    right, bottom = np.ceil(on_canvas.max(axis=0)).astype(int) + pad
-    size = (int(right - left), int(bottom - top))
+    extent = (xs.min() + x0, ys.min() + y0, xs.max() + x0 + 1, ys.max() + y0 + 1)
+    on_canvas = apply(to_canvas, corners(extent))
+    left, top = (int(v) - pad for v in np.floor(on_canvas.min(axis=0)))
+    right, bottom = (int(v) + pad for v in np.ceil(on_canvas.max(axis=0)))
+    size = right - left, bottom - top
 
-    to_patch = np.array([[1, 0, -left], [0, 1, -top], [0, 0, 1]], dtype=np.float64) @ to_canvas
+    to_patch = translation(-left, -top) @ to_canvas
     image = cv2.warpPerspective(frame, to_patch, size, borderMode=cv2.BORDER_REPLICATE)
-    from_region = to_patch @ np.array([[1, 0, x0], [0, 1, y0], [0, 0, 1]], dtype=np.float64)
-    alpha = cv2.warpPerspective(mask, from_region, size)
+    alpha = cv2.warpPerspective(mask, to_patch @ translation(x0, y0), size)
     if feather > 0:
         k = feather * 2 + 1
         alpha = cv2.GaussianBlur(alpha, (k, k), 0)
@@ -50,7 +48,7 @@ def make_layer(frame: np.ndarray, mask: np.ndarray, region: Box,
     if moments["m00"] == 0:
         return None
     center = (left + moments["m10"] / moments["m00"], top + moments["m01"] / moments["m00"])
-    return Layer(image=image, alpha=alpha, origin=(int(left), int(top)), center=center)
+    return Layer(image=image, alpha=alpha, origin=(left, top), center=center)
 
 
 def spread_offsets(layers: list[Layer], spacing: float) -> list[tuple[float, float]]:
@@ -59,7 +57,7 @@ def spread_offsets(layers: list[Layer], spacing: float) -> list[tuple[float, flo
         return [(0.0, 0.0)] * len(layers)
     centers = np.array([layer.center for layer in layers])
     shifts = (centers - centers.mean(axis=0)) * (spacing - 1.0)
-    return [tuple(s) for s in shifts]
+    return [(float(dx), float(dy)) for dx, dy in shifts]
 
 
 def render(backdrop: np.ndarray, layers: list[Layer], spacing: float = 1.0,
@@ -75,8 +73,8 @@ def render(backdrop: np.ndarray, layers: list[Layer], spacing: float = 1.0,
     placed = []
     left = top = 0
     right, bottom = w, h
-    for layer, (dx, dy) in zip(layers, offsets):
-        x, y = layer.origin[0] + int(round(dx)), layer.origin[1] + int(round(dy))
+    for layer, (dx, dy) in zip(layers, offsets, strict=True):
+        x, y = layer.origin[0] + round(dx), layer.origin[1] + round(dy)
         ph, pw = layer.alpha.shape
         placed.append((layer, x, y))
         if abs(dx) > 0.5 or abs(dy) > 0.5:

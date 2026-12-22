@@ -16,10 +16,12 @@ import gradio as gr
 import numpy as np
 
 from stopmotion import SegmentOptions, Session, ai, load_clip, probe
+from stopmotion.align import METHODS as ALIGN_METHODS
 
 FILMSTRIP_SIZE = 24
 SELECTED_COLOUR = (60, 200, 60)  # BGR border on chosen poses
 CLASSICAL, AI = "Background subtraction", "AI model"
+DEFAULTS = SegmentOptions()
 
 
 def _rgb(image: np.ndarray) -> np.ndarray:
@@ -100,48 +102,61 @@ def on_generate(path, start, end, poses, align, density, spacing, opacity, shado
     keyframes = session.auto_keyframes(int(poses))
     image, note = _render(session, keyframes, _options(*segmentation), spacing, opacity, shadow)
     note += f" · {len(session.clip)} frames analysed in {time.perf_counter() - started:.1f}s"
+    note += "".join(f"\n\n⚠ {warning}" for warning in session.warnings())
     return (session, keyframes, image, note, _filmstrip(session, keyframes),
             ", ".join(map(str, keyframes)), _rgb(session.panorama.image))
 
 
-def _update(session, keyframes, spacing, opacity, shadow, segmentation):
+def _refresh(session, keyframes, look, segmentation):
+    """New values for every live output after the poses or settings changed."""
     keyframes = sorted(set(keyframes))
-    image, note = _render(session, keyframes, _options(*segmentation), spacing, opacity, shadow)
+    image, note = _render(session, keyframes, _options(*segmentation), *look)
     return keyframes, image, note, _filmstrip(session, keyframes), ", ".join(map(str, keyframes))
 
 
-def on_setting(session, keyframes, spacing, opacity, shadow, *segmentation):
-    if session is None:
-        return (gr.skip(),) * 5
-    return _update(session, keyframes, spacing, opacity, shadow, segmentation)
+def _live(choose_keyframes):
+    """Turn "which poses now?" into a handler for one of the live controls.
+
+    Every live control sends the same inputs: the session, the current poses,
+    the control's own value, then the look and segmentation settings.
+    """
+    def handler(session, keyframes, value, spacing, opacity, shadow, *segmentation, event=None):
+        if session is None:
+            return (gr.skip(),) * 5
+        chosen = choose_keyframes(session, keyframes, value if event is None else event.index)
+        return _refresh(session, chosen, (spacing, opacity, shadow), segmentation)
+    return handler
 
 
-def on_pose_count(session, poses, spacing, opacity, shadow, *segmentation):
-    if session is None:
-        return (gr.skip(),) * 5
-    return _update(session, session.auto_keyframes(int(poses)), spacing, opacity, shadow, segmentation)
+def _keep(session, keyframes, value):
+    return keyframes
 
 
-def on_filmstrip_click(event: gr.SelectData, session, keyframes, spacing, opacity, shadow,
-                       *segmentation):
-    if session is None:
-        return (gr.skip(),) * 5
-    frame = _filmstrip_frames(session, keyframes)[event.index]
-    keyframes = [i for i in keyframes if i != frame] if frame in keyframes else keyframes + [frame]
-    return _update(session, keyframes, spacing, opacity, shadow, segmentation)
+def _repick(session, keyframes, count):
+    return session.auto_keyframes(int(count))
 
 
-def on_frames_text(session, text, spacing, opacity, shadow, *segmentation):
-    if session is None:
-        raise gr.Error("Generate a composite first.")
+def _toggle(session, keyframes, position):
+    frame = _filmstrip_frames(session, keyframes)[position]
+    return [i for i in keyframes if i != frame] if frame in keyframes else [*keyframes, frame]
+
+
+def _parse(session, keyframes, text):
     try:
-        keyframes = [int(part) for part in text.replace(" ", "").split(",") if part]
+        chosen = [int(part) for part in text.replace(" ", "").split(",") if part]
     except ValueError:
         raise gr.Error("Frames must be comma-separated numbers, e.g. 0, 12, 30.") from None
-    bad = [i for i in keyframes if not 0 <= i < len(session.clip)]
+    bad = [i for i in chosen if not 0 <= i < len(session.clip)]
     if bad:
         raise gr.Error(f"Frame(s) {bad} are outside 0–{len(session.clip) - 1}.")
-    return _update(session, keyframes, spacing, opacity, shadow, segmentation)
+    return chosen
+
+
+on_setting, on_pose_count, on_frames_text = _live(_keep), _live(_repick), _live(_parse)
+
+
+def on_filmstrip_click(event: gr.SelectData, *inputs):
+    return _live(_toggle)(*inputs, event=event)
 
 
 # ── Layout ──────────────────────────────────────────────────────────────
@@ -182,18 +197,19 @@ with gr.Blocks(title="Stop-Motion Composite") as demo:
                 method = gr.Radio([CLASSICAL, AI], value=CLASSICAL, label="Method",
                                   info=None if ai.is_available() else
                                   "AI needs `pip install onnxruntime`.")
-                ai_model = gr.Dropdown(list(ai.MODELS), value="u2netp", label="AI model",
+                ai_model = gr.Dropdown(list(ai.MODELS), value=DEFAULTS.ai_model, label="AI model",
                                        info="Downloaded on first use.")
-                threshold = gr.Slider(10, 80, value=35, step=1, label="Threshold",
+                threshold = gr.Slider(10, 80, value=DEFAULTS.threshold, step=1, label="Threshold",
                                       info="Lower catches fainter parts of the subject.")
-                morph_size = gr.Slider(3, 15, value=7, step=2, label="Gap closing")
+                morph_size = gr.Slider(3, 15, value=DEFAULTS.morph_size, step=2, label="Gap closing")
                 with gr.Row():
-                    dilate = gr.Slider(0, 8, value=0, step=1, label="Grow")
-                    erode = gr.Slider(0, 8, value=0, step=1, label="Shrink")
-                feather = gr.Slider(0, 20, value=3, step=1, label="Edge feather")
-                min_object = gr.Slider(0.0, 2.0, value=0.05, step=0.01, label="Ignore objects below (% of frame)")
+                    dilate = gr.Slider(0, 8, value=DEFAULTS.dilate, step=1, label="Grow")
+                    erode = gr.Slider(0, 8, value=DEFAULTS.erode, step=1, label="Shrink")
+                feather = gr.Slider(0, 20, value=DEFAULTS.feather, step=1, label="Edge feather")
+                min_object = gr.Slider(0.0, 2.0, value=DEFAULTS.min_object_pct, step=0.01,
+                                       label="Ignore objects below (% of frame)")
                 gr.Markdown("**Alignment** — press Generate again after changing")
-                align = gr.Radio(["orb", "flow"], value="orb", label="Method",
+                align = gr.Radio(ALIGN_METHODS, value=ALIGN_METHODS[0], label="Method",
                                  info="orb: fast. flow: for snow, water, sky.")
                 density = gr.Slider(3, 30, value=12, step=1, label="Backdrop frames")
 
@@ -214,14 +230,16 @@ with gr.Blocks(title="Stop-Motion Composite") as demo:
         on_generate, [video, start, end, poses, align, density, *look, *segmentation],
         [session_state, keyframes_state, result, status, filmstrip, frames_text, backdrop])
 
-    poses.release(on_pose_count, [session_state, poses, *look, *segmentation], live_outputs)
-    setting_inputs = [session_state, keyframes_state, *look, *segmentation]
+    def live(trigger, handler, value):
+        trigger(handler, [session_state, keyframes_state, value, *look, *segmentation], live_outputs)
+
+    live(poses.release, on_pose_count, poses)
+    live(frames_text.submit, on_frames_text, frames_text)
+    live(filmstrip.select, on_filmstrip_click, frames_text)
     for slider in (spacing, opacity, threshold, morph_size, dilate, erode, feather, min_object):
-        slider.release(on_setting, setting_inputs, live_outputs)
+        live(slider.release, on_setting, slider)
     for control in (shadow, method, ai_model):
-        control.input(on_setting, setting_inputs, live_outputs)
-    filmstrip.select(on_filmstrip_click, setting_inputs, live_outputs)
-    frames_text.submit(on_frames_text, [session_state, frames_text, *look, *segmentation], live_outputs)
+        live(control.input, on_setting, control)
 
 
 if __name__ == "__main__":

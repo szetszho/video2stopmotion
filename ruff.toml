@@ -1,0 +1,8 @@
+line-length = 110
+
+[lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[lint.per-file-ignores]
+"app.py" = ["B008"]           # gr.Progress() as a default is how Gradio injects it
+"tests/conftest.py" = ["E402"]

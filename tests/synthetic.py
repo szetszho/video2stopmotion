@@ -73,8 +73,13 @@ def _draw_figure(img: np.ndarray, mask: np.ndarray, cx: float, cy: float,
 
 def make_clip(n_frames: int = 60, frame_size: tuple[int, int] = (640, 360),
               pan_px: float = 900.0, noise: float = 2.5, exposure_drift: float = 0.04,
-              seed: int = 7) -> SyntheticClip:
-    """Render a clip.  ``frame_size`` is (width, height)."""
+              posts: int = 0, seed: int = 7) -> SyntheticClip:
+    """Render a clip.  ``frame_size`` is (width, height).
+
+    ``posts`` adds that many dark tree trunks near the camera.  They sweep
+    through the frame faster than the scenery (parallax) and are bigger than
+    the subject, which is what misleads a naive motion tracker.
+    """
     rng = np.random.default_rng(seed)
     fw, fh = frame_size
     world_w, world_h = int(fw + pan_px + 80), int(fh + 120)
@@ -98,6 +103,10 @@ def make_clip(n_frames: int = 60, frame_size: tuple[int, int] = (640, 360),
         mask = np.zeros((fh, fw), np.uint8)
         lean = 25 * np.cos(t[i] * np.pi * 2)
         _draw_figure(frame, mask, centers[i, 0] - ox, centers[i, 1] - oy, lean)
+        for k in range(posts):
+            x = int((k + 0.7) * (fw + 2 * pan_px) / posts - 2.0 * (ox - offsets[0, 0]))
+            cv2.rectangle(frame, (x, 0), (x + 34, fh), (35, 50, 62), -1)
+            cv2.rectangle(mask, (x, 0), (x + 34, fh), 0, -1)
         gain = 1.0 + exposure_drift * np.sin(t[i] * np.pi * 3)
         noisy = frame.astype(np.float32) * gain + rng.normal(0, noise, frame.shape)
         frames.append(np.clip(noisy, 0, 255).astype(np.uint8))

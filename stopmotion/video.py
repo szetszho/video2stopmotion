@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+from .geometry import Size, shrink_to
+
 
 @dataclass(frozen=True)
 class VideoInfo:
@@ -35,6 +37,11 @@ class Clip:
     def __len__(self) -> int:
         return len(self.frames)
 
+    @property
+    def size(self) -> Size:
+        h, w = self.frames[0].shape[:2]
+        return w, h
+
 
 def _open(path: str) -> cv2.VideoCapture:
     cap = cv2.VideoCapture(path)
@@ -56,18 +63,6 @@ def probe(path: str) -> VideoInfo:
         cap.release()
 
 
-def read_frame(path: str, time_sec: float) -> np.ndarray | None:
-    """Decode a single frame (for previews)."""
-    cap = _open(path)
-    try:
-        fps = float(cap.get(cv2.CAP_PROP_FPS)) or 30.0
-        cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, int(time_sec * fps)))
-        ok, frame = cap.read()
-        return frame if ok else None
-    finally:
-        cap.release()
-
-
 def load_clip(path: str, start: float = 0.0, end: float | None = None,
               max_side: int = 1920, max_frames: int = 300) -> Clip:
     """Decode the frames between ``start`` and ``end`` seconds.
@@ -81,10 +76,15 @@ def load_clip(path: str, start: float = 0.0, end: float | None = None,
     try:
         fps = float(cap.get(cv2.CAP_PROP_FPS)) or 30.0
         total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        first = max(0, int(round(start * fps)))
-        last = total - 1 if end is None else min(total - 1, int(round(end * fps)))
-        if last < first:
+        first = max(0, round(start * fps))
+        if end is not None and end < start:
             raise ValueError("End time must be after start time.")
+        if total <= 0:
+            # Some containers (WebM, streams) do not record a frame count.
+            total = first + max_frames if end is None else int(end * fps) + 2
+        last = total - 1 if end is None else min(total - 1, round(end * fps))
+        if last < first:
+            raise ValueError("Start time is past the end of the video.")
 
         stride = max(1, -(-(last - first + 1) // max_frames))
         cap.set(cv2.CAP_PROP_POS_FRAMES, first)
@@ -98,12 +98,7 @@ def load_clip(path: str, start: float = 0.0, end: float | None = None,
             ok, frame = cap.read()
             if not ok:
                 break
-            h, w = frame.shape[:2]
-            if max(h, w) > max_side:
-                scale = max_side / max(h, w)
-                frame = cv2.resize(frame, (round(w * scale), round(h * scale)),
-                                   interpolation=cv2.INTER_AREA)
-            frames.append(frame)
+            frames.append(shrink_to(frame, max_side))
             times.append(index / fps)
     finally:
         cap.release()

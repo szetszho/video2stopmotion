@@ -11,6 +11,7 @@ import logging
 import os
 import urllib.request
 from dataclasses import dataclass
+from functools import lru_cache
 
 import cv2
 import numpy as np
@@ -102,3 +103,9 @@ class Segmenter:
         mask = (mask - low) / (high - low) if high - low > 1e-6 else np.zeros_like(mask)
         mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_LINEAR)
         return (mask * 255).astype(np.uint8)
+
+
+@lru_cache(maxsize=2)
+def load_segmenter(model: str) -> Segmenter:
+    """Shared across sessions, so each model is loaded into memory once."""
+    return Segmenter(model)

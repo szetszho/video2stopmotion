@@ -8,7 +8,8 @@ import time
 
 import cv2
 
-from .pipeline import SegmentOptions, Session
+from .align import METHODS
+from .pipeline import DEFAULT_OPTIONS, SEGMENT_METHODS, SegmentOptions, Session
 from .video import load_clip
 
 
@@ -28,11 +29,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--spacing", type=float, default=1.0, help=">1 spreads poses apart")
     p.add_argument("--opacity", type=float, default=1.0)
     p.add_argument("--no-shadow", action="store_true")
-    p.add_argument("--align", choices=["orb", "flow"], default="orb")
+    p.add_argument("--align", choices=METHODS, default=METHODS[0])
     p.add_argument("--backdrop-frames", type=int, default=12)
-    p.add_argument("--segment", choices=["classical", "ai"], default="classical")
-    p.add_argument("--ai-model", default="u2netp")
-    p.add_argument("--threshold", type=int, default=35)
+    p.add_argument("--segment", choices=SEGMENT_METHODS, default=DEFAULT_OPTIONS.method)
+    p.add_argument("--ai-model", default=DEFAULT_OPTIONS.ai_model)
+    p.add_argument("--threshold", type=int, default=DEFAULT_OPTIONS.threshold)
     p.add_argument("--max-side", type=int, default=1920, help="downscale larger videos to this")
     p.add_argument("--save-backdrop", default=None, help="also write the empty backdrop here")
     args = p.parse_args(argv)
@@ -53,8 +54,12 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 1
     options = SegmentOptions(method=args.segment, ai_model=args.ai_model, threshold=args.threshold)
-    image = session.render(frames, options, spacing=args.spacing, opacity=args.opacity,
-                           shadow=not args.no_shadow)
+    try:
+        image = session.render(frames, options, spacing=args.spacing, opacity=args.opacity,
+                               shadow=not args.no_shadow)
+    except (RuntimeError, ValueError) as exc:  # e.g. onnxruntime or the model is missing
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     if not cv2.imwrite(args.output, image):
         print(f"error: could not write {args.output}", file=sys.stderr)
         return 1
@@ -65,6 +70,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"{args.output}: {image.shape[1]}x{image.shape[0]}, "
           f"{len(frames) - len(missing)} poses from frames {frames} "
           f"in {time.perf_counter() - started:.1f}s")
+    for warning in session.warnings():
+        print(f"warning: {warning}", file=sys.stderr)
     if missing:
         print(f"warning: no subject found in frames {missing}", file=sys.stderr)
     return 0

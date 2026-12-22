@@ -65,8 +65,9 @@ image = session.render(frames, spacing=1.3)         # milliseconds; call as ofte
 | Parts of the subject are missing | Lower **Threshold** (20–25), or **Grow** +1–2 |
 | Background halo around the subject | **Shrink** +1, or raise **Threshold** |
 | Backdrop is smeared or doubled (snow, water, sky) | Alignment **flow**, then Generate |
+| The wrong thing is cut out | Trim so the subject is visible and moving throughout; the app warns if it was rarely found |
 | A pose is missing entirely | The status line names the frame; pick a neighbouring one in the filmstrip |
-| Subject and background are similar colours | Cut-out method **AI model** |
+| Subject barely moves, or matches the background's colours | Cut-out method **AI model** |
 
 ## AI cut-outs (optional)
 
@@ -84,22 +85,26 @@ image = session.render(frames, spacing=1.3)         # milliseconds; call as ofte
 ```
 stopmotion/
 ├── video.py      decode a time range (sequential read, bounded memory)
-├── align.py      per-frame camera motion: ORB features or dense flow → similarity transform
-├── track.py      find the subject in every frame at low resolution; pick evenly spaced poses
-├── panorama.py   median backdrop on an expanded canvas, subject masked out
-├── segment.py    background subtraction in frame space around the tracked subject
+├── align.py      camera motion: precise frame-to-frame steps, and a layout on the canvas
+├── background.py each frame's own background, rebuilt from its neighbours in time
+├── segment.py    difference from that background → a clean mask
+├── track.py      follow the subject through the clip; pick evenly spaced poses
+├── panorama.py   the visible backdrop: exposure-matched, blended, subject masked out
 ├── compose.py    cut-out layers, spacing, blending
 ├── pipeline.py   Session: prepare once, then cached layers and instant re-renders
 ├── ai.py         optional ONNX segmentation
+├── geometry.py   transform and box helpers
 └── cli.py
 app.py            Gradio UI
 tests/            pytest suite driven by a synthetic clip with known ground truth
 ```
 
+Two backgrounds are used on purpose. The canvas backdrop only has to look good; over a long pan it is always a few pixels off any single frame. Cutting the subject out needs better than that, so each frame is compared with its own neighbours warped onto it, which also copes with trees and posts near the camera.
+
 The core package depends only on OpenCV and NumPy.
 
 ```bash
-pip install pytest && python -m pytest tests
+pip install pytest ruff && python -m pytest tests && ruff check .
 ```
 
 ## License

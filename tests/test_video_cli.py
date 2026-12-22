@@ -1,9 +1,9 @@
 import cv2
 import pytest
+from synthetic import write_video
 
 from stopmotion import load_clip, probe
 from stopmotion.cli import main
-from synthetic import write_video
 
 
 @pytest.fixture(scope="module")

@@ -2,22 +2,28 @@
 
 ``Session.prepare`` does the expensive, once-per-clip work (alignment,
 tracking, backdrop).  Everything after that — choosing poses, re-spacing,
-changing opacity — reuses cached results and returns in well under a second,
-which is what makes interactive refinement possible.
+changing opacity — reuses cached results, which is what makes interactive
+refinement possible.
 """
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 
 import cv2
 import numpy as np
 
 from . import compose, segment, track
-from .align import Progress, align_frames
+from .align import Alignment, Progress, align_frames
+from .background import LocalBackground
 from .compose import Layer
+from .geometry import expand
 from .panorama import Panorama, build_panorama
 from .video import Clip
+
+SEGMENT_METHODS = ("classical", "ai")
+_MAX_CACHED_LAYERS = 200
 
 
 @dataclass(frozen=True)
@@ -27,11 +33,29 @@ class SegmentOptions:
     method: str = "classical"       # "classical" (background subtraction) or "ai"
     ai_model: str = "u2netp"
     threshold: int = 35             # classical only: lower = more sensitive
-    morph_size: int = 7             # gap-closing kernel
+    morph_size: int = 5             # gap-closing kernel
     dilate: int = 0
     erode: int = 0
-    feather: int = 3                # edge softness in px
-    min_object_pct: float = 0.05    # ignore blobs smaller than this % of the frame
+    feather: int = 2                # edge softness in px
+    min_object_pct: float = 0.02    # ignore pieces smaller than this % of the frame
+
+    def __post_init__(self) -> None:
+        if self.method not in SEGMENT_METHODS:
+            raise ValueError(f"Unknown segmentation method: {self.method!r}")
+
+
+DEFAULT_OPTIONS = SegmentOptions()
+
+
+@dataclass
+class _Prepared:
+    """Everything ``prepare`` computes; replaced as a whole, never half-updated."""
+
+    alignment: Alignment
+    background: LocalBackground
+    track: track.Track
+    panorama: Panorama
+    positions: np.ndarray
 
 
 class Session:
@@ -39,111 +63,116 @@ class Session:
         if len(clip) == 0:
             raise ValueError("Clip has no frames.")
         self.clip = clip
-        self.panorama: Panorama | None = None
-        self.track: track.Track | None = None
-        self.positions: np.ndarray | None = None
-        self._layers: dict[tuple[int, SegmentOptions], Layer | None] = {}
-        self._segmenters: dict[str, object] = {}
-        self._thumbnails: dict[tuple[int, int], np.ndarray] = {}
+        self._prepared: _Prepared | None = None
+        self._layers: OrderedDict[tuple[int, SegmentOptions], Layer | None] = OrderedDict()
 
     # ── Stage 1: once per clip ──────────────────────────────────────────
     def prepare(self, align_method: str = "orb", backdrop_density: int = 12,
                 progress: Progress | None = None) -> None:
         report = progress or (lambda fraction, message: None)
-        frames = self.clip.frames
+        frames, fps = self.clip.frames, self.clip.fps
+        size = self.clip.size
         report(0.0, "Aligning frames")
-        transforms = align_frames(
-            frames, method=align_method,
-            progress=lambda f, m: report(0.6 * f, m))
+        alignment = align_frames(frames, method=align_method,
+                                 progress=lambda f, m: report(0.6 * f, m))
         report(0.6, "Tracking subject")
-        self.track = track.track_subject(frames, transforms, density=backdrop_density)
-        report(0.8, "Building backdrop")
-        size = (frames[0].shape[1], frames[0].shape[0])
-        exclude = [segment.expand_box(b, 0.35, 12, size) if b else None for b in self.track.boxes]
-        self.panorama = build_panorama(frames, transforms, density=backdrop_density, exclude=exclude)
-        self.positions = track.canvas_positions(self.track, self.panorama)
+        subject = track.track_subject(frames, alignment, fps)
+        report(0.85, "Building backdrop")
+        panorama = build_panorama(
+            frames, alignment.to_reference, density=backdrop_density,
+            exclude=[expand(b, 0.35, 12, size) if b else None for b in subject.boxes])
+        self._prepared = _Prepared(
+            alignment=alignment, background=LocalBackground(frames, alignment, fps),
+            track=subject, panorama=panorama,
+            positions=track.canvas_positions(subject, panorama.transforms))
         self._layers.clear()
-        self._thumbnails.clear()
         report(1.0, "Ready")
 
     @property
-    def ready(self) -> bool:
-        return self.panorama is not None
-
-    def _require_ready(self) -> None:
-        if not self.ready:
+    def _ready(self) -> _Prepared:
+        if self._prepared is None:
             raise RuntimeError("Call prepare() first.")
+        return self._prepared
+
+    @property
+    def panorama(self) -> Panorama:
+        return self._ready.panorama
+
+    @property
+    def track(self) -> track.Track:
+        return self._ready.track
+
+    @property
+    def positions(self) -> np.ndarray:
+        """Subject centre on the canvas per frame (NaN where not found)."""
+        return self._ready.positions
+
+    def warnings(self) -> list[str]:
+        """Plain-language notes about anything that is likely to look wrong."""
+        n, notes = len(self.clip), []
+        lost, found = len(self._ready.alignment.lost), int(self.track.found.sum())
+        if lost > 0.05 * n:
+            notes.append(f"Camera motion could not be measured in {lost} of {n} frames; "
+                         "the backdrop may be misaligned. Try the 'flow' alignment.")
+        if found < 0.5 * n:
+            notes.append(f"The subject was only found in {found} of {n} frames. "
+                         "Try trimming to where it is clearly visible and moving.")
+        return notes
 
     # ── Stage 2: cheap, repeatable ──────────────────────────────────────
     def auto_keyframes(self, count: int) -> list[int]:
-        self._require_ready()
         return track.select_keyframes(self.positions, count)
 
-    def layer(self, index: int, options: SegmentOptions = SegmentOptions()) -> Layer | None:
+    def layer(self, index: int, options: SegmentOptions = DEFAULT_OPTIONS) -> Layer | None:
         """Cut-out for one frame, or None if no subject was found there."""
-        self._require_ready()
         key = (index, options)
         if key not in self._layers:
             self._layers[key] = self._extract(index, options)
+            if len(self._layers) > _MAX_CACHED_LAYERS:
+                self._layers.popitem(last=False)
+        self._layers.move_to_end(key)
         return self._layers[key]
 
     def _extract(self, index: int, options: SegmentOptions) -> Layer | None:
-        frame = self.clip.frames[index]
-        h, w = frame.shape[:2]
-        hint = self.track.boxes[index]
+        ready, (w, h) = self._ready, self.clip.size
+        frame, hint = self.clip.frames[index], ready.track.boxes[index]
         # Work in a window around the tracked subject: faster, and it keeps
         # unrelated motion elsewhere in the frame out of the mask.
-        region = segment.expand_box(hint, 0.6, 32, (w, h)) if hint else (0, 0, w, h)
+        region = expand(hint, 0.6, 32, (w, h)) if hint else (0, 0, w, h)
         x0, y0, x1, y1 = region
         crop = frame[y0:y1, x0:x1]
 
         if options.method == "ai":
-            _, raw = cv2.threshold(self._segmenter(options.ai_model).predict(crop),
-                                   127, 255, cv2.THRESH_BINARY)
-        elif options.method == "classical":
-            background, covered = segment.backdrop_in_frame(self.panorama, index, region)
-            raw = segment.classical_mask(crop, background, covered, options.threshold)
+            from .ai import load_segmenter  # optional dependency, loaded on demand
+            soft = load_segmenter(options.ai_model).predict(crop)
+            raw = cv2.threshold(soft, 127, 255, cv2.THRESH_BINARY)[1]
         else:
-            raise ValueError(f"Unknown segmentation method: {options.method!r}")
+            background, known = ready.background.view(index, region, ready.track.boxes)
+            raw = segment.hysteresis(segment.difference(crop, background, known), options.threshold)
 
-        local_hint = (hint[0] - x0, hint[1] - y0, hint[2] - x0, hint[3] - y0) if hint else None
-        min_area = int(options.min_object_pct / 100.0 * w * h)
         mask = segment.close_and_fill(raw, options.morph_size)
-        mask = segment.pick_subject(mask, local_hint, min_area)
+        near = expand(hint, 0.15, 4, (w, h)) if hint else None
+        local = (near[0] - x0, near[1] - y0, near[2] - x0, near[3] - y0) if near else None
+        mask = segment.pick_subject(mask, local, int(options.min_object_pct / 100 * w * h))
         mask = segment.grow(mask, options.dilate, options.erode)
-        return compose.make_layer(frame, mask, region, self.panorama.transforms[index],
+        return compose.make_layer(frame, mask, region, ready.panorama.transforms[index],
                                   options.feather)
 
-    def _segmenter(self, model: str):
-        if model not in self._segmenters:
-            from .ai import Segmenter  # optional dependency, loaded on demand
-            self._segmenters[model] = Segmenter(model)
-        return self._segmenters[model]
-
-    def render(self, keyframes: list[int], options: SegmentOptions = SegmentOptions(),
+    def render(self, keyframes: list[int], options: SegmentOptions = DEFAULT_OPTIONS,
                spacing: float = 1.0, opacity: float = 1.0, shadow: bool = True) -> np.ndarray:
         """Composite the chosen frames, earliest first, over the backdrop."""
-        self._require_ready()
         layers = [self.layer(i, options) for i in sorted(set(keyframes))]
-        return compose.render(self.panorama.image, [l for l in layers if l is not None],
+        return compose.render(self.panorama.image, [x for x in layers if x is not None],
                               spacing=spacing, opacity=opacity, shadow=shadow)
 
     def thumbnail(self, index: int, height: int = 160) -> np.ndarray:
-        """A crop of frame ``index`` centred on the subject, for pose pickers."""
-        self._require_ready()
-        key = (index, height)
-        if key not in self._thumbnails:
-            frame = self.clip.frames[index]
-            h, w = frame.shape[:2]
-            box = self.track.boxes[index]
-            if box is not None:
-                side = min(h, w, int(max(box[2] - box[0], box[3] - box[1]) * 1.6) + 16)
-                cx, cy = (box[0] + box[2]) // 2, (box[1] + box[3]) // 2
-                x0 = max(0, min(w - side, cx - side // 2))
-                y0 = max(0, min(h - side, cy - side // 2))
-                frame = frame[y0:y0 + side, x0:x0 + side]
-            scale = height / frame.shape[0]
-            self._thumbnails[key] = cv2.resize(
-                frame, (max(1, round(frame.shape[1] * scale)), height),
-                interpolation=cv2.INTER_AREA)
-        return self._thumbnails[key]
+        """A square crop of frame ``index`` centred on the subject, for pose pickers."""
+        frame, box = self.clip.frames[index], self.track.boxes[index]
+        w, h = self.clip.size
+        if box is not None:
+            side = min(h, w, int(max(box[2] - box[0], box[3] - box[1]) * 1.6) + 16)
+            x = max(0, min(w - side, (box[0] + box[2] - side) // 2))
+            y = max(0, min(h - side, (box[1] + box[3] - side) // 2))
+            frame = frame[y:y + side, x:x + side]
+        width = max(1, round(frame.shape[1] * height / frame.shape[0]))
+        return cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)

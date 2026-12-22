@@ -14,6 +14,8 @@ _TILE_PIXELS = 1_000_000
 # Samples further than this from the median (0-255 levels) are rejected.
 _INLIER_RANGE = 70.0
 _MAX_LOG_GAIN = 0.12
+# Largest camera movement between frames used, as a fraction of the short side.
+_MAX_STRIDE = 0.2
 
 
 @dataclass
@@ -111,6 +113,22 @@ def _soft_box(box: Box, size: Size) -> np.ndarray:
     return np.minimum(cv2.blur(keep, (k, k)), keep)
 
 
+def _choose_frames(transforms: list[np.ndarray], size: Size, density: int) -> list[int]:
+    """At least ``density`` frames, evenly spaced in time, plus more during fast pans.
+
+    Every spot needs several views, both to vote the subject out and to fade
+    gradually between exposures, so consecutive picks must overlap well.
+    """
+    n = len(transforms)
+    centers = np.concatenate([apply(t, np.array([[size[0] / 2, size[1] / 2]])) for t in transforms])
+    span = min(size) * abs(transforms[n // 2][0, 0])
+    moved = np.linalg.norm(np.diff(centers, axis=0), axis=1) / (_MAX_STRIDE * span)
+    # Progress through the clip, measured in "picks due" by time or by motion.
+    due = np.concatenate([[0.0], np.cumsum(np.maximum(moved, max(2, density - 1) / max(1, n - 1)))])
+    picks = np.searchsorted(due, np.arange(0, due[-1] + 1e-6)).tolist()
+    return sorted({min(p, n - 1) for p in picks} | {n - 1})
+
+
 def build_panorama(frames: list[np.ndarray], transforms: list[np.ndarray],
                    density: int = 12, max_dim: int = 6000,
                    exclude: list[Box | None] | None = None) -> Panorama:
@@ -126,8 +144,7 @@ def build_panorama(frames: list[np.ndarray], transforms: list[np.ndarray],
     (canvas_w, canvas_h), to_canvas = _canvas_layout((w, h), transforms, max_dim)
     transforms = [to_canvas @ t for t in transforms]
 
-    count = max(1, min(max(3, density), len(frames)))
-    used = sorted(set(np.linspace(0, len(frames) - 1, count).round().astype(int).tolist()))
+    used = _choose_frames(transforms, (w, h), density)
     gains = _exposure_gains([frames[i] for i in used], [transforms[i] for i in used],
                             (canvas_w, canvas_h))
     falloff = _edge_falloff((w, h))

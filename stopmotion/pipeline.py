@@ -32,7 +32,7 @@ class SegmentOptions:
 
     method: str = "classical"       # "classical" (background subtraction) or "ai"
     ai_model: str = "u2netp"
-    threshold: int = 35             # classical only: lower = more sensitive
+    threshold: int = 30             # classical only: lower = more sensitive
     morph_size: int = 5             # gap-closing kernel
     dilate: int = 0
     erode: int = 0
@@ -156,7 +156,7 @@ class Session:
         mask = segment.pick_subject(mask, local, int(options.min_object_pct / 100 * w * h))
         mask = segment.grow(mask, options.dilate, options.erode)
         return compose.make_layer(frame, mask, region, ready.panorama.transforms[index],
-                                  options.feather)
+                                  options.feather, ready.panorama.image)
 
     def render(self, keyframes: list[int], options: SegmentOptions = DEFAULT_OPTIONS,
                spacing: float = 1.0, opacity: float = 1.0, shadow: bool = True) -> np.ndarray:

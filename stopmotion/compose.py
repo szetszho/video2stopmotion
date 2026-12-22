@@ -24,8 +24,13 @@ class Layer:
 
 
 def make_layer(frame: np.ndarray, mask: np.ndarray, region: Box,
-               to_canvas: np.ndarray, feather: int) -> Layer | None:
-    """Warp a frame-space cut-out (``mask`` covers ``region``) onto the canvas."""
+               to_canvas: np.ndarray, feather: int,
+               backdrop: np.ndarray | None = None) -> Layer | None:
+    """Warp a frame-space cut-out (``mask`` covers ``region``) onto the canvas.
+
+    With a ``backdrop``, the patch is adjusted to its exposure, so whatever
+    background comes along at the edges (spray, shadow) blends in.
+    """
     ys, xs = np.nonzero(mask)
     if len(xs) == 0:
         return None
@@ -40,6 +45,8 @@ def make_layer(frame: np.ndarray, mask: np.ndarray, region: Box,
     to_patch = translation(-left, -top) @ to_canvas
     image = cv2.warpPerspective(frame, to_patch, size, borderMode=cv2.BORDER_REPLICATE)
     alpha = cv2.warpPerspective(mask, to_patch @ translation(x0, y0), size)
+    if backdrop is not None:
+        image = _match_surroundings(image, alpha, (left, top), backdrop)
     if feather > 0:
         k = feather * 2 + 1
         alpha = cv2.GaussianBlur(alpha, (k, k), 0)
@@ -49,6 +56,23 @@ def make_layer(frame: np.ndarray, mask: np.ndarray, region: Box,
         return None
     center = (left + moments["m10"] / moments["m00"], top + moments["m01"] / moments["m00"])
     return Layer(image=image, alpha=alpha, origin=(left, top), center=center)
+
+
+def _match_surroundings(image: np.ndarray, alpha: np.ndarray, origin: tuple[int, int],
+                        backdrop: np.ndarray) -> np.ndarray:
+    """Scale ``image`` so that the area around the cut-out agrees with the backdrop."""
+    (x, y), (h, w) = origin, alpha.shape
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(backdrop.shape[1], x + w), min(backdrop.shape[0], y + h)
+    if x0 >= x1 or y0 >= y1:
+        return image
+    window = np.s_[y0 - y:y1 - y, x0 - x:x1 - x]
+    behind = backdrop[y0:y1, x0:x1]
+    around = (cv2.dilate(alpha, np.ones((9, 9), np.uint8))[window] == 0) & behind.any(axis=2)
+    if around.sum() < 50:
+        return image
+    gain = np.median((behind[around] + 4.0) / (image[window][around] + 4.0), axis=0)
+    return cv2.multiply(image, (*np.clip(gain, 0.75, 1.33), 1.0))
 
 
 def spread_offsets(layers: list[Layer], spacing: float) -> list[tuple[float, float]]:

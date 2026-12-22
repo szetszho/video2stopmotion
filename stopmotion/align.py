@@ -54,6 +54,11 @@ class Alignment:
             found[j] = onto
         return found
 
+    def onto(self, index: int, other: int) -> np.ndarray:
+        """Transform from any frame onto ``index``; less exact than ``neighbours``
+        over a short gap, but free of drift over a long one."""
+        return np.linalg.inv(self.to_reference[index]) @ self.to_reference[other]
+
 
 def _disagreement(a: np.ndarray, b: np.ndarray, size: Size) -> float:
     """How far apart two transforms put the corners of a frame, in pixels."""

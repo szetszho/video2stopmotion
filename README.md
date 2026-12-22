@@ -63,9 +63,11 @@ image = session.render(frames, spacing=1.3)         # milliseconds; call as ofte
 | Problem | Try |
 |---|---|
 | Parts of the subject are missing | Lower **Threshold** (20–25), or **Grow** +1–2 |
+| Dark helmet or clothing lost against dark trees | Cut-out method **AI model** with `isnet-general` |
 | Background halo around the subject | **Shrink** +1, or raise **Threshold** |
 | Backdrop is smeared or doubled (snow, water, sky) | Alignment **flow**, then Generate |
-| The wrong thing is cut out | Trim so the subject is visible and moving throughout; the app warns if it was rarely found |
+| Poses pile up on short turns | Raise **Spacing** (2–2.5 suits turns towards the camera), or fewer poses |
+| The wrong person or thing is cut out | Trim so nobody else passes close to the camera, and so the subject is visible and moving throughout; the app warns if it was rarely found |
 | A pose is missing entirely | The status line names the frame; pick a neighbouring one in the filmstrip |
 | Subject barely moves, or matches the background's colours | Cut-out method **AI model** |
 

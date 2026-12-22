@@ -65,7 +65,7 @@ def _fetch(name: str, spec: ModelSpec) -> str:
     path = os.path.join(_CACHE_DIR, f"{name}.onnx")
     if not os.path.exists(path):
         logger.info("Downloading %s model ...", name)
-        partial = path + ".part"
+        partial = f"{path}.{os.getpid()}.part"  # two processes may download at once
         try:
             urllib.request.urlretrieve(spec.url, partial)
         except Exception as exc:

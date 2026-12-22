@@ -9,6 +9,8 @@ import numpy as np
 
 from .geometry import Box, overlap
 
+_SQRT = np.sqrt(np.arange(256) * 255.0).round().astype(np.uint8)
+
 
 @dataclass(frozen=True)
 class Blob:
@@ -24,6 +26,9 @@ def difference(frame: np.ndarray, background: np.ndarray, known: np.ndarray,
 
     * Edge-preserving denoise removes codec block noise that otherwise
       speckles the mask.
+    * Values are compared on a square-root scale, close to how brightness is
+      perceived: a black helmet against dark trees then counts for as much
+      as a much larger step on bright snow, where spray and shadows vary.
     * Exposure is matched on the pixels both images cover.
     * Each pixel is compared with the *range* of background values in its 3x3
       neighbourhood, so a one-pixel alignment error along a sharp edge scores
@@ -37,7 +42,8 @@ def difference(frame: np.ndarray, background: np.ndarray, known: np.ndarray,
     if not known.any():
         return np.zeros(frame.shape[:2], np.uint8)
     gain = np.median((background[known] + 4.0) / (frame[known] + 4.0), axis=0)
-    matched = np.clip(frame * np.clip(gain, 0.7, 1.4), 0, 255).astype(np.uint8)
+    matched = cv2.LUT(np.clip(frame * np.clip(gain, 0.7, 1.4), 0, 255).astype(np.uint8), _SQRT)
+    background = cv2.LUT(background, _SQRT)
 
     around = np.ones((3, 3), np.uint8)
     below = cv2.subtract(cv2.erode(background, around), matched)
@@ -69,7 +75,7 @@ def _colour_histogram(image: np.ndarray, mask: np.ndarray) -> np.ndarray:
 def find_blobs(image: np.ndarray, diff: np.ndarray, threshold: float, min_area: int,
                limit: int = 8) -> list[Blob]:
     """Candidate moving objects: the ``limit`` largest."""
-    size = max(3, max(diff.shape) // 60 | 1)
+    size = max(3, max(diff.shape) // 100 | 1)
     mask = cv2.morphologyEx(hysteresis(diff, threshold), cv2.MORPH_CLOSE,
                             np.ones((size, size), np.uint8))
     _, labels, stats, centers = cv2.connectedComponentsWithStats(mask)
@@ -95,23 +101,28 @@ def pick_subject(mask: np.ndarray, hint: Box | None, min_area: int) -> np.ndarra
     """Keep the connected pieces of a binary mask that belong to the subject.
 
     With a ``hint`` box (from tracking) the piece overlapping it most is the
-    subject, and other pieces lying mostly inside the box are kept too, so a
-    detached foot or pole survives while residue beside the subject does not.
-    Without a hint, only the largest piece is kept.
+    subject; without one, the largest.  Pieces within a hand's breadth of it
+    are kept too, so a detached ski or pole survives while another person a
+    few metres behind does not.
     """
     _, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
     ids = [i for i in range(1, len(stats)) if stats[i, cv2.CC_STAT_AREA] >= min_area]
     if not ids:
         return np.zeros_like(mask)
-    area = {i: int(stats[i, cv2.CC_STAT_AREA]) for i in ids}
-    inside = dict.fromkeys(ids, 0.0)
-    if hint is not None:
-        for i in ids:
-            x, y, w, h = (int(v) for v in stats[i, :4])
-            inside[i] = overlap((x, y, x + w, y + h), hint) / (w * h)
-    main = max(ids, key=lambda i: (inside[i] * area[i], area[i]))
+
+    def score(i: int) -> tuple[float, int]:
+        x, y, w, h, area = (int(v) for v in stats[i])
+        inside = overlap((x, y, x + w, y + h), hint) / (w * h) if hint else 0.0
+        return inside * area, area
+
+    main = max(ids, key=score)
+    apart = cv2.distanceTransform((labels != main).astype(np.uint8), cv2.DIST_L2, 3)
+    reach = 0.06 * max(stats[main, cv2.CC_STAT_WIDTH], stats[main, cv2.CC_STAT_HEIGHT]) + 2
     keep = np.zeros(len(stats), np.uint8)
-    keep[[main] + [i for i in ids if inside[i] >= 0.5]] = 255
+    for i in ids:
+        if i == main or (stats[i, cv2.CC_STAT_AREA] < 0.5 * stats[main, cv2.CC_STAT_AREA]
+                         and apart[labels == i].min() <= reach):
+            keep[i] = 255
     return keep[labels]
 
 
